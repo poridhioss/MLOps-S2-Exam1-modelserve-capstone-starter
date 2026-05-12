@@ -1,51 +1,178 @@
 # ModelServe
 
-> MLOps with Cloud Season 2 — Capstone Exam
+Production ML serving platform for credit card fraud detection. Built with FastAPI, MLflow, Feast, Redis, Prometheus, Grafana, Docker, Pulumi, and GitHub Actions.
 
-<!-- TODO: Write a 2-3 sentence project description -->
-
-## Prerequisites
-
-<!-- TODO: List everything needed to run this project -->
-
-## Quick Start (Local Development)
-
-<!-- TODO: Step-by-step instructions to go from fresh clone to working stack.
-     A grader should be able to follow these and have the system running
-     in under 15 minutes. -->
-
-## REST Endpoints
-
-<!-- TODO: Fill in this table -->
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/health` | |
-| POST | `/predict` | |
-| GET | `/predict/<id>?explain=true` | |
-| GET | `/metrics` | |
-
-## Environment Variables
-
-<!-- TODO: List all environment variables with descriptions.
-     Must match .env.example -->
-
-## GitHub Secrets
-
-<!-- TODO: List all secrets the CI/CD pipeline needs (without values) -->
-
-| Secret | Purpose |
-|--------|---------|
-| | |
-
-## Engineering Documentation
-
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture documentation, ADRs, runbook, and known limitations.
-
-## Dataset
-
-[Credit Card Transactions Fraud Detection](https://www.kaggle.com/datasets/kartik2112/fraud-detection) — Simulated credit card transactions generated using Sparkov. Use `fraudTrain.csv` (~1.3M rows, 22 features). Entity key: `cc_num`.
+**MLOps with Cloud Season 2 — Capstone Project** (Poridhi.io)
 
 ---
 
-*MLOps with Cloud Season 2 — Capstone: ModelServe | Poridhi.io*
+## Quick Start
+
+```bash
+# 1. Clone and enter the repo
+git clone https://github.com/<your-username>/modelserve.git
+cd modelserve
+
+# 2. Run the full bootstrap
+chmod +x scripts/bootstrap.sh
+./scripts/bootstrap.sh
+```
+
+This installs dependencies, runs the DVC pipeline, trains the model, sets up Feast, and starts all Docker services.
+
+---
+
+## Architecture
+
+```
+Kaggle Dataset → DVC Pipeline → MLflow + Feast → FastAPI → Prometheus → Grafana
+```
+
+All services run on a single EC2 instance via Docker Compose (Option A topology). See `docs/ARCHITECTURE.md` for ADRs, runbook, and design rationale.
+
+---
+
+## API Endpoints
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/health` | GET | Health check with model version |
+| `/predict` | POST | Predict fraud for `{"entity_id": <cc_num>}` |
+| `/predict/{entity_id}?explain=true` | GET | Predict with feature values |
+| `/metrics` | GET | Prometheus metrics |
+
+### Example
+
+```bash
+# Health
+curl http://localhost:8000/health
+
+# Predict
+curl -X POST http://localhost:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{"entity_id": 2703186189652095}'
+
+# Explain
+curl "http://localhost:8000/predict/2703186189652095?explain=true"
+```
+
+---
+
+## Services
+
+| Service | Port | URL |
+|---|---|---|
+| FastAPI | 8000 | http://localhost:8000 |
+| MLflow | 5000 | http://localhost:5000 |
+| Prometheus | 9090 | http://localhost:9090 |
+| Grafana | 3000 | http://localhost:3000 |
+| Postgres | 5432 | internal |
+| Redis | 6379 | internal |
+
+---
+
+## DVC Pipeline
+
+```bash
+dvc repro  # runs all stages
+```
+
+Stages: `data_ingestion` → `data_preprocessing` → `feature_engineering` → `feast_preprocess` → `model_training`
+
+---
+
+## Project Structure
+
+```
+modelserve/
+├── app/                        # FastAPI inference service
+│   ├── main.py                 # Endpoints (health, predict, metrics)
+│   ├── schemas.py              # Pydantic models
+│   ├── model_loader.py         # MLflow model loading
+│   ├── feature_client.py       # Feast SDK wrapper
+│   ├── metrics.py              # Prometheus metrics
+│   └── tests/                  # pytest suite
+├── src/Pipelines/              # DVC pipeline stages
+│   ├── Data_Ingestion/
+│   ├── Data_Preprocessing/
+│   ├── Feature_Engineering/
+│   ├── Feature_Store/          # feast_preprocess.py
+│   └── Model_Training/
+├── feast_repo/                 # Feast config + feature definitions
+├── training/                   # train.py entrypoint + artifacts
+├── infrastructure/             # Pulumi IaC (VPC, EC2, ECR, S3)
+├── monitoring/                 # Prometheus + Grafana config
+├── scripts/                    # bootstrap.sh, materialize_features.py
+├── docs/                       # ARCHITECTURE.md, GRAFANA_SETUP.md
+├── .github/workflows/          # CI/CD pipeline
+├── docker-compose.yml          # Full local stack
+├── Dockerfile                  # Multi-stage API image
+├── dvc.yaml                    # Pipeline definition
+├── params.yaml                 # All pipeline parameters
+└── requirements.txt            # Python dependencies
+```
+
+---
+
+## Infrastructure (Pulumi)
+
+```bash
+cd infrastructure
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+pulumi stack init dev
+pulumi config set aws:region ap-southeast-1
+pulumi config set publicKey "$(cat ~/.ssh/modelserve-key.pub)"
+pulumi up
+```
+
+Provisions: VPC, public subnet, security group, EC2 (t3.medium), Elastic IP, ECR repository, S3 bucket, IAM role.
+
+**Teardown:** `pulumi destroy -y` (do this at the end of each session to avoid charges).
+
+---
+
+## CI/CD (GitHub Actions)
+
+Triggered on push to `main`. Three jobs: test → build-and-push → deploy.
+
+Required GitHub Secrets:
+
+| Secret | Description |
+|---|---|
+| `AWS_ACCESS_KEY_ID` | IAM credentials |
+| `AWS_SECRET_ACCESS_KEY` | IAM credentials |
+| `AWS_REGION` | e.g. `ap-southeast-1` |
+| `EC2_HOST` | Elastic IP from Pulumi output |
+| `EC2_SSH_KEY` | Private SSH key (PEM) |
+| `ECR_REPO_URL` | ECR URL from Pulumi output |
+
+---
+
+## Tests
+
+```bash
+pytest app/tests/ -v
+```
+
+Tests use mocked MLflow and Feast — no infrastructure needed.
+
+---
+
+## Environment Variables
+
+See `.env.example` for the full list. Key variables:
+
+| Variable | Default | Description |
+|---|---|---|
+| `MLFLOW_TRACKING_URI` | `http://mlflow:5000` | MLflow server URL |
+| `MLFLOW_MODEL_NAME` | `fraud-detection-model` | Registered model name |
+| `REDIS_HOST` | `redis` | Redis host for Feast |
+| `FEAST_REPO_PATH` | `feast_repo` | Path to Feast repo |
+
+---
+
+## Documentation
+
+- `docs/ARCHITECTURE.md` — ADRs, system design, runbook, known limitations
+- `docs/GRAFANA_SETUP.md` — Step-by-step Grafana dashboard creation guide
