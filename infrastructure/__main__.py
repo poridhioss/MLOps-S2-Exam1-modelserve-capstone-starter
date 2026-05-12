@@ -1,6 +1,9 @@
 """
 ModelServe — Pulumi Infrastructure (Option A: Single EC2)
 
+Designed for Poridhi sandbox environment.
+Uses provided sandbox AWS credentials directly.
+
 Creates:
   - VPC with public subnet, internet gateway, route table
   - Security group (SSH:22, HTTP:80, API:8000, MLflow:5000,
@@ -11,20 +14,13 @@ Creates:
   - S3 bucket for MLflow artifacts
   - IAM role + instance profile for EC2 → ECR + S3 access
 
-Usage:
-  cd infrastructure
-  python -m venv venv && source venv/bin/activate
-  pip install -r requirements.txt
-  pulumi stack init dev
-  pulumi config set aws:region ap-southeast-1
-  pulumi up
-
 Teardown:
   pulumi destroy -y
 """
 
 import pulumi
 import pulumi_aws as aws
+import json
 
 # ─── Configuration ───────────────────────────────────────────────────────────
 
@@ -32,8 +28,20 @@ config = pulumi.Config()
 project_name = "modelserve"
 instance_type = config.get("instanceType") or "t3.medium"
 
-# Ubuntu 22.04 LTS AMI — update for your region if needed
-# This uses the AWS SSM parameter to get the latest Ubuntu AMI
+# Common tags — exam requires Project: modelserve on ALL resources
+common_tags = {
+    "Project": "modelserve",
+    "ManagedBy": "pulumi",
+}
+
+def tags_with_name(name: str) -> dict:
+    """Merge common tags with a Name tag."""
+    return {**common_tags, "Name": name}
+
+# Get current region
+current_region = aws.get_region()
+
+# Ubuntu 22.04 LTS AMI
 ubuntu_ami = aws.ec2.get_ami(
     most_recent=True,
     owners=["099720109477"],  # Canonical
@@ -56,14 +64,14 @@ vpc = aws.ec2.Vpc(
     cidr_block="10.0.0.0/16",
     enable_dns_hostnames=True,
     enable_dns_support=True,
-    tags={"Name": f"{project_name}-vpc"},
+    tags=tags_with_name(f"{project_name}-vpc"),
 )
 
 # Internet Gateway
 igw = aws.ec2.InternetGateway(
     f"{project_name}-igw",
     vpc_id=vpc.id,
-    tags={"Name": f"{project_name}-igw"},
+    tags=tags_with_name(f"{project_name}-igw"),
 )
 
 # Public Subnet
@@ -72,8 +80,8 @@ public_subnet = aws.ec2.Subnet(
     vpc_id=vpc.id,
     cidr_block="10.0.1.0/24",
     map_public_ip_on_launch=True,
-    availability_zone=pulumi.Output.concat(aws.get_region().name, "a"),
-    tags={"Name": f"{project_name}-public-subnet"},
+    availability_zone=f"{current_region.name}a",
+    tags=tags_with_name(f"{project_name}-public-subnet"),
 )
 
 # Route Table
@@ -86,7 +94,7 @@ route_table = aws.ec2.RouteTable(
             gateway_id=igw.id,
         ),
     ],
-    tags={"Name": f"{project_name}-rt"},
+    tags=tags_with_name(f"{project_name}-rt"),
 )
 
 # Associate route table with subnet
@@ -128,7 +136,7 @@ security_group = aws.ec2.SecurityGroup(
             protocol="tcp", from_port=9090, to_port=9090,
             cidr_blocks=["0.0.0.0/0"], description="Prometheus",
         ),
-        # HTTP (optional, for reverse proxy)
+        # HTTP
         aws.ec2.SecurityGroupIngressArgs(
             protocol="tcp", from_port=80, to_port=80,
             cidr_blocks=["0.0.0.0/0"], description="HTTP",
@@ -140,36 +148,64 @@ security_group = aws.ec2.SecurityGroup(
             cidr_blocks=["0.0.0.0/0"], description="All outbound",
         ),
     ],
-    tags={"Name": f"{project_name}-sg"},
+    tags=tags_with_name(f"{project_name}-sg"),
 )
 
 # ─── IAM Role for EC2 ───────────────────────────────────────────────────────
 
 ec2_role = aws.iam.Role(
     f"{project_name}-ec2-role",
-    assume_role_policy="""{
+    assume_role_policy=json.dumps({
         "Version": "2012-10-17",
         "Statement": [{
             "Action": "sts:AssumeRole",
             "Effect": "Allow",
-            "Principal": {"Service": "ec2.amazonaws.com"}
-        }]
-    }""",
-    tags={"Name": f"{project_name}-ec2-role"},
+            "Principal": {"Service": "ec2.amazonaws.com"},
+        }],
+    }),
+    tags=tags_with_name(f"{project_name}-ec2-role"),
 )
 
-# ECR access
-aws.iam.RolePolicyAttachment(
-    f"{project_name}-ecr-policy",
-    role=ec2_role.name,
-    policy_arn="arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly",
-)
-
-# S3 access
-aws.iam.RolePolicyAttachment(
-    f"{project_name}-s3-policy",
-    role=ec2_role.name,
-    policy_arn="arn:aws:iam::aws:policy/AmazonS3FullAccess",
+# Inline policy for ECR + S3 access (avoids needing iam:AttachRolePolicy
+# permission which some sandboxes restrict)
+ec2_inline_policy = aws.iam.RolePolicy(
+    f"{project_name}-ec2-inline-policy",
+    role=ec2_role.id,
+    policy=json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "ecr:GetAuthorizationToken",
+                    "ecr:BatchCheckLayerAvailability",
+                    "ecr:GetDownloadUrlForLayer",
+                    "ecr:BatchGetImage",
+                    "ecr:PutImage",
+                    "ecr:InitiateLayerUpload",
+                    "ecr:UploadLayerPart",
+                    "ecr:CompleteLayerUpload",
+                    "ecr:DescribeRepositories",
+                    "ecr:ListImages",
+                ],
+                "Resource": "*",
+            },
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:DeleteObject",
+                    "s3:ListBucket",
+                    "s3:GetBucketLocation",
+                ],
+                "Resource": [
+                    "arn:aws:s3:::modelserve-*",
+                    "arn:aws:s3:::modelserve-*/*",
+                ],
+            },
+        ],
+    }),
 )
 
 instance_profile = aws.iam.InstanceProfile(
@@ -187,16 +223,19 @@ ecr_repo = aws.ecr.Repository(
     image_scanning_configuration=aws.ecr.RepositoryImageScanningConfigurationArgs(
         scan_on_push=True,
     ),
-    tags={"Name": f"{project_name}-ecr"},
+    tags=tags_with_name(f"{project_name}-ecr"),
 )
 
 # ─── S3 Bucket (MLflow artifacts) ───────────────────────────────────────────
 
+stack_name = pulumi.get_stack()
+bucket_name = f"{project_name}-artifacts-{stack_name}"
+
 artifacts_bucket = aws.s3.BucketV2(
     f"{project_name}-artifacts",
-    bucket=f"{project_name}-mlflow-artifacts",
+    bucket=bucket_name,
     force_destroy=True,
-    tags={"Name": f"{project_name}-artifacts"},
+    tags=tags_with_name(f"{project_name}-artifacts"),
 )
 
 # ─── EC2 Instance ────────────────────────────────────────────────────────────
@@ -204,19 +243,23 @@ artifacts_bucket = aws.s3.BucketV2(
 # User data script — installs Docker + Docker Compose on first boot
 user_data = """#!/bin/bash
 set -euxo pipefail
+exec > /var/log/user-data.log 2>&1
+
+echo "=== User data script started at $(date) ==="
 
 # Update system
 apt-get update -y
-apt-get upgrade -y
+apt-get install -y ca-certificates curl gnupg lsb-release git unzip
 
-# Install Docker
+# Install Docker via official script
 curl -fsSL https://get.docker.com | sh
 systemctl enable docker
 systemctl start docker
 
 # Install Docker Compose plugin
 mkdir -p /usr/local/lib/docker/cli-plugins
-curl -fsSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 \
+COMPOSE_VERSION=$(curl -s https://api.github.com/repos/docker/compose/releases/latest | grep -oP '"tag_name": "\\K[^"]+')
+curl -fsSL "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-x86_64" \\
     -o /usr/local/lib/docker/cli-plugins/docker-compose
 chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
 
@@ -224,19 +267,19 @@ chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
 usermod -aG docker ubuntu
 
 # Install AWS CLI v2
-curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "/tmp/awscliv2.zip"
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "/tmp/awscliv2.zip"
 cd /tmp && unzip -q awscliv2.zip && ./aws/install
+cd /home/ubuntu
 
-echo "Bootstrap complete"
+echo "=== User data script completed at $(date) ==="
 """
 
-# Key pair — you must create this manually or import an existing one
+# Key pair
 key_pair = aws.ec2.KeyPair(
     f"{project_name}-keypair",
     key_name=f"{project_name}-key",
-    # IMPORTANT: Replace this with your actual public key
     public_key=config.require("publicKey"),
-    tags={"Name": f"{project_name}-keypair"},
+    tags=tags_with_name(f"{project_name}-keypair"),
 )
 
 ec2_instance = aws.ec2.Instance(
@@ -252,7 +295,7 @@ ec2_instance = aws.ec2.Instance(
         volume_size=30,
         volume_type="gp3",
     ),
-    tags={"Name": f"{project_name}-server"},
+    tags=tags_with_name(f"{project_name}-server"),
 )
 
 # Elastic IP
@@ -260,12 +303,14 @@ eip = aws.ec2.Eip(
     f"{project_name}-eip",
     instance=ec2_instance.id,
     domain="vpc",
-    tags={"Name": f"{project_name}-eip"},
+    tags=tags_with_name(f"{project_name}-eip"),
 )
 
 # ─── Exports ─────────────────────────────────────────────────────────────────
 
 pulumi.export("vpc_id", vpc.id)
+pulumi.export("subnet_id", public_subnet.id)
+pulumi.export("security_group_id", security_group.id)
 pulumi.export("public_ip", eip.public_ip)
 pulumi.export("ec2_instance_id", ec2_instance.id)
 pulumi.export("ecr_repo_url", ecr_repo.repository_url)
