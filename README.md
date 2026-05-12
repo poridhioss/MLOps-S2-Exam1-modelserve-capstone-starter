@@ -10,7 +10,14 @@ Production ML serving platform for credit card fraud detection. Built with FastA
 
 ```bash
 # 1. Clone and enter the repo
-git clone https://github.com/<your-username>/modelserve.git
+ssh-keygen -t ed25519 -C "anol.mahi@gmail.com"
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/id_ed25519
+cat ~/.ssh/id_ed25519.pub
+git config --global user.email "anol.mahi@gmail.com"
+git config --global user.name "Mahi"
+## After this will add the key to github 
+git clone git@github.com:mahi-anol/MLOps-S2-Exam1-modelserve-capstone-starter.git
 cd modelserve
 
 # 2. Run the full bootstrap
