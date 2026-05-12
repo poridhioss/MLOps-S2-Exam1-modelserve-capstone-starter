@@ -66,3 +66,6 @@ collect.py
 *.zip
 
 !training/features.parquet
+.dvc.dvc/cache/
+.dvc/cache/
+.dvc/cache/
