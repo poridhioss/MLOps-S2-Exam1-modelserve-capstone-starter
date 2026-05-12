@@ -63,3 +63,6 @@ htmlcov/
 # Misc
 repo_snapshot.txt
 collect.py
+*.zip
+
+!training/features.parquet

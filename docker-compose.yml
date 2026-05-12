@@ -2,6 +2,14 @@
 # ModelServe — Docker Compose (Local Development Stack)
 # ============================================================================
 
+# ============================================================================
+# ModelServe — Docker Compose (Local Development + EC2 Deployment)
+# ============================================================================
+# Usage:
+#   Local:  docker compose up -d
+#   EC2:    API_IMAGE=<ecr-url>:latest docker compose up -d
+# ============================================================================
+
 services:
 
   # --- Postgres (MLflow backend store) ---
@@ -69,7 +77,9 @@ services:
     restart: unless-stopped
 
   # --- FastAPI Inference Service ---
+  # Uses local build by default; set API_IMAGE env var for ECR image on EC2
   api:
+    image: ${API_IMAGE:-}
     build:
       context: .
       dockerfile: Dockerfile

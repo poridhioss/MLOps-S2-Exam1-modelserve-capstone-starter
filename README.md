@@ -18,7 +18,7 @@ git config --global user.email "anol.mahi@gmail.com"
 git config --global user.name "Mahi"
 ## After this will add the key to github 
 git clone git@github.com:mahi-anol/MLOps-S2-Exam1-modelserve-capstone-starter.git
-cd modelserve
+cd MLOps-S2-Exam1-modelserve-capstone-starter
 
 # 2. Run the full bootstrap
 chmod +x scripts/bootstrap.sh
@@ -124,12 +124,24 @@ modelserve/
 ## Infrastructure (Pulumi)
 
 ```bash
+curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+unzip awscliv2.zip
+sudo ./aws/install
+
+aws configure
+#### ENter credentials
+
+curl -fsSL https://get.pulumi.com | sh
+
 cd infrastructure
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
+pulumi login --local
+
 pulumi stack init dev
-pulumi config set aws:region ap-southeast-1
+ssh-keygen -t rsa -b 4096 -f ~/.ssh/modelserve-key
 pulumi config set publicKey "$(cat ~/.ssh/modelserve-key.pub)"
+pulumi config set aws:region ap-southeast-1
 pulumi up
 ```
 
