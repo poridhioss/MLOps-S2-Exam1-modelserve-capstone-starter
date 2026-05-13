@@ -9,16 +9,20 @@
 # Required GitHub Secrets:
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION,
 #   EC2_HOST (Elastic IP), EC2_SSH_KEY (private PEM key),
-#   ECR_REPO_URL (from pulumi output)
+#   ECR_REPO_URL (e.g. 816740068175.dkr.ecr.ap-southeast-1.amazonaws.com/modelserve)
+#
+# IMPORTANT: First deploy to a fresh EC2 must be done manually via
+#   scripts/bootstrap.sh (it trains the model, materializes features, etc.)
+#   CI/CD handles subsequent deploys — swapping the API image only.
 # ============================================================================
 
 name: ModelServe CI/CD
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
-    branches: [main]
+    branches: [master]
 
 env:
   AWS_REGION: ${{ secrets.AWS_REGION }}
@@ -49,9 +53,7 @@ jobs:
   build-and-push:
     needs: test
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    outputs:
-      image_tag: ${{ steps.meta.outputs.image_tag }}
+    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -67,97 +69,102 @@ jobs:
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Set image tag
-        id: meta
+      - name: Build and tag Docker image
         run: |
-          IMAGE_TAG="${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPO_URL ##*/ }}:${GITHUB_SHA::8}"
-          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
-
-      - name: Build Docker image
-        run: |
-          docker build -t ${{ secrets.ECR_REPO_URL }}:${GITHUB_SHA::8} \
-                       -t ${{ secrets.ECR_REPO_URL }}:latest .
+          SHORT_SHA="${GITHUB_SHA::8}"
+          docker build \
+            -t "${{ secrets.ECR_REPO_URL }}:${SHORT_SHA}" \
+            -t "${{ secrets.ECR_REPO_URL }}:latest" .
 
       - name: Push to ECR
         run: |
-          docker push ${{ secrets.ECR_REPO_URL }}:${GITHUB_SHA::8}
-          docker push ${{ secrets.ECR_REPO_URL }}:latest
+          SHORT_SHA="${GITHUB_SHA::8}"
+          docker push "${{ secrets.ECR_REPO_URL }}:${SHORT_SHA}"
+          docker push "${{ secrets.ECR_REPO_URL }}:latest"
 
   # ─── Job 3: Deploy to EC2 ────────────────────────────────────────────────
   deploy:
     needs: build-and-push
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ secrets.AWS_REGION }}
-
       - name: Set up SSH key
         run: |
           mkdir -p ~/.ssh
           echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H ${{ secrets.EC2_HOST }} >> ~/.ssh/known_hosts 2>/dev/null || true
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null || true
 
       - name: Deploy to EC2
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          ECR_REPO_URL: ${{ secrets.ECR_REPO_URL }}
-          IMAGE_TAG: ${GITHUB_SHA::8}
         run: |
-          ssh -o StrictHostKeyChecking=no -i ~/.ssh/deploy_key ubuntu@${{ secrets.EC2_HOST }} << 'DEPLOY_SCRIPT'
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/deploy_key \
+            ubuntu@"${{ secrets.EC2_HOST }}" \
+            "ECR_REPO_URL='${{ secrets.ECR_REPO_URL }}' \
+             AWS_REGION='${{ secrets.AWS_REGION }}' \
+             AWS_ACCESS_KEY_ID='${{ secrets.AWS_ACCESS_KEY_ID }}' \
+             AWS_SECRET_ACCESS_KEY='${{ secrets.AWS_SECRET_ACCESS_KEY }}' \
+             GITHUB_REPO='${{ github.repository }}' \
+             bash -s" << 'DEPLOY_SCRIPT'
             set -euo pipefail
-            echo "=== Starting deployment ==="
+            echo "=== Deployment started at $(date) ==="
 
-            # Login to ECR
-            aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | \
-              docker login --username AWS --password-stdin ${{ secrets.ECR_REPO_URL }}
+            # --- ECR login ---
+            aws ecr get-login-password --region "${AWS_REGION}" | \
+              docker login --username AWS --password-stdin "${ECR_REPO_URL}"
 
-            # Pull latest image
-            docker pull ${{ secrets.ECR_REPO_URL }}:latest
+            # --- Pull latest image ---
+            docker pull "${ECR_REPO_URL}:latest"
 
-            # Navigate to repo
-            cd ~/modelserve || { git clone https://github.com/${{ github.repository }}.git ~/modelserve && cd ~/modelserve; }
+            # --- Ensure repo is cloned ---
+            if [ ! -d ~/modelserve ]; then
+              git clone "https://github.com/${GITHUB_REPO}.git" ~/modelserve
+            fi
+            cd ~/modelserve
             git fetch origin main
             git reset --hard origin/main
 
-            # Create .env if missing
+            # --- Create .env if missing ---
             if [ ! -f .env ]; then
               cp .env.example .env 2>/dev/null || echo "MLFLOW_TRACKING_URI=http://mlflow:5000" > .env
             fi
 
-            # Update docker-compose to use ECR image for API
-            export API_IMAGE="${{ secrets.ECR_REPO_URL }}:latest"
+            # --- Check if this is a fresh EC2 (no containers running) ---
+            if ! docker compose ps --status running 2>/dev/null | grep -q postgres; then
+              echo "=== Fresh EC2 detected — running full bootstrap ==="
+              echo "WARNING: First deploy must be done manually with scripts/bootstrap.sh"
+              echo "CI/CD can only update the API image on an already-bootstrapped EC2."
+              echo "Run: ssh into EC2 → cd modelserve → ./scripts/bootstrap.sh"
+              exit 1
+            fi
 
-            # Stop old API container, restart with new image
-            docker compose stop api
+            # --- Stop old API, start with new ECR image ---
+            docker compose stop api || true
+
+            # Ensure infra services are running
             docker compose up -d postgres redis mlflow
-            sleep 10
+            sleep 5
 
             # Start API with ECR image
-            API_IMAGE="${{ secrets.ECR_REPO_URL }}:latest" docker compose up -d api
+            API_IMAGE="${ECR_REPO_URL}:latest" docker compose up -d api
+
+            # Start monitoring
             docker compose up -d prometheus grafana
 
+            # --- Health check loop ---
             echo "=== Waiting for health check ==="
             for i in $(seq 1 30); do
               if curl -sf http://localhost:8000/health > /dev/null 2>&1; then
                 echo "Health check passed!"
                 curl -s http://localhost:8000/health
+                echo ""
+                echo "=== Deployment completed at $(date) ==="
                 exit 0
               fi
-              echo "Attempt $i/30 — waiting..."
+              echo "Attempt ${i}/30 — waiting 5s..."
               sleep 5
             done
 
-            echo "Health check failed after 150 seconds"
+            echo "=== Health check FAILED after 150 seconds ==="
             docker compose logs api --tail 50
             exit 1
           DEPLOY_SCRIPT
@@ -165,9 +172,11 @@ jobs:
       - name: Verify deployment
         run: |
           sleep 10
-          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://${{ secrets.EC2_HOST }}:8000/health || echo "000")
-          if [ "$HTTP_STATUS" = "200" ]; then
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            "http://${{ secrets.EC2_HOST }}:8000/health" || echo "000")
+          if [ "${HTTP_STATUS}" = "200" ]; then
             echo "Deployment verified — /health returned 200"
+            curl -s "http://${{ secrets.EC2_HOST }}:8000/health"
           else
-            echo "Warning: /health returned $HTTP_STATUS (service may still be starting)"
+            echo "Warning: /health returned ${HTTP_STATUS} (service may still be starting)"
           fi
